@@ -7,8 +7,8 @@ use http::{HeaderMap, StatusCode};
 use http_body_util::Full;
 use hyper::body::{Body, Frame, SizeHint};
 
-/// A handler's answer. Bodies are either complete buffers or, with the `sse`
-/// feature, a live stream; both travel as one `hyper::Response` body type.
+/// A handler's answer. Bodies are either complete buffers or a live chunk
+/// stream; both travel as one `hyper::Response` body type.
 pub struct Response {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -72,19 +72,28 @@ impl Response {
         self
     }
 
+    /// Stream a body of unknown length: each `Bytes` sent on `rx` becomes one
+    /// DATA frame. The receiver is the whole backpressure contract — a full
+    /// channel stalls the producer, never the connection.
+    pub fn stream(
+        status: StatusCode,
+        content_type: &'static str,
+        rx: tokio::sync::mpsc::Receiver<Bytes>,
+    ) -> Self {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        Self {
+            status,
+            headers,
+            body: ResBody::Stream(StreamBody { rx }),
+        }
+    }
+
     #[cfg(feature = "sse")]
     pub fn sse(rx: tokio::sync::mpsc::Receiver<Bytes>) -> Self {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-        headers.insert(
-            HeaderName::from_static("cache-control"),
-            HeaderValue::from_static("no-cache"),
-        );
-        Self {
-            status: StatusCode::OK,
-            headers,
-            body: ResBody::Sse(SseBody { rx }),
-        }
+        Self::stream(StatusCode::OK, "text/event-stream", rx)
+            .with_header("cache-control", "no-cache")
+            .with_header("x-accel-buffering", "no")
     }
 
     pub(crate) fn into_hyper(self) -> hyper::Response<ResBody> {
@@ -177,8 +186,7 @@ impl SseEvent {
 
 pub(crate) enum ResBody {
     Full(Full<Bytes>),
-    #[cfg(feature = "sse")]
-    Sse(SseBody),
+    Stream(StreamBody),
 }
 
 impl Body for ResBody {
@@ -197,35 +205,30 @@ impl Body for ResBody {
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             },
-            #[cfg(feature = "sse")]
-            ResBody::Sse(sse) => Pin::new(sse).poll_frame(cx),
+            ResBody::Stream(stream) => Pin::new(stream).poll_frame(cx),
         }
     }
 
     fn is_end_stream(&self) -> bool {
         match self {
             ResBody::Full(full) => full.is_end_stream(),
-            #[cfg(feature = "sse")]
-            ResBody::Sse(_) => false,
+            ResBody::Stream(_) => false,
         }
     }
 
     fn size_hint(&self) -> SizeHint {
         match self {
             ResBody::Full(full) => full.size_hint(),
-            #[cfg(feature = "sse")]
-            ResBody::Sse(_) => SizeHint::default(),
+            ResBody::Stream(_) => SizeHint::default(),
         }
     }
 }
 
-#[cfg(feature = "sse")]
-pub(crate) struct SseBody {
+pub(crate) struct StreamBody {
     rx: tokio::sync::mpsc::Receiver<Bytes>,
 }
 
-#[cfg(feature = "sse")]
-impl Body for SseBody {
+impl Body for StreamBody {
     type Data = Bytes;
     type Error = std::io::Error;
 

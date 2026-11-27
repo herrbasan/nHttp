@@ -14,9 +14,11 @@ pub struct ServerConfig {
     pub auth_exempt_paths: Vec<String>,
     /// Connection cap. Rejections answer `503`, they never queue.
     pub max_connections: usize,
-    /// Body cap; overflow answers `413`.
+    /// Body cap for buffered routes; overflow answers `413`. Streaming routes
+    /// bypass it — their handler enforces its own cap.
     pub max_body_bytes: usize,
-    /// Bound on the request head and on the whole body read.
+    /// Bound on the request head and on a buffered body read. Streaming routes
+    /// own their read policy.
     pub read_timeout: Duration,
     /// A connection with no bytes flowing for this long is closed.
     pub idle_timeout: Duration,

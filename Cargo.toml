@@ -1,6 +1,6 @@
 [package]
 name = "nhttp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Lean HTTP/1.1 transport core for the nTeligence Rust stack (bare tokio + hyper)"
@@ -9,8 +9,9 @@ repository = "https://github.com/herrbasan/nHttp"
 
 [features]
 default = []
-# Server-sent events: a Response::sse(body) streaming hyper Body over an
-# mpsc::Receiver<Bytes>. Zero additional crates.
+# Server-sent events: `Response::sse(body)` is sugar over the always-available
+# `Response::stream(status, content_type, body)`. Kept as a feature so v0.1.0
+# callers that gate their SSE code keep compiling unchanged. Zero extra crates.
 sse = []
 
 [dependencies]

@@ -23,9 +23,9 @@ use tokio::time::Sleep;
 
 use crate::config::ServerConfig;
 use crate::metrics::Metrics;
-use crate::request::Request as NRequest;
+use crate::request::{IncomingBody, Request as NRequest, StreamRequest};
 use crate::response::{ResBody, Response};
-use crate::router::Router;
+use crate::router::{RouteHandler, Router};
 
 /// Ceiling on concurrent 503 writers, so a connection flood cannot turn into a
 /// task flood.
@@ -366,6 +366,10 @@ impl Drop for InFlightBody {
     }
 }
 
+/// The route decides when the body is read, not the other way round. A
+/// streaming route is handed the live body without a byte buffered or a cap
+/// applied; a buffered route (and an unrouted path, which must keep answering
+/// `413` for an oversized body) goes through `read_body` exactly as before.
 async fn handle_request<S>(
     router: Arc<Router<S>>,
     state: S,
@@ -381,7 +385,8 @@ where
     let path = parts.uri.path().to_string();
     let query = parts.uri.query().map(str::to_string);
 
-    // Auth is decided on the head alone: an unauthenticated body is never read.
+    // Auth is decided on the head alone: an unauthenticated body is never read,
+    // buffered or streaming.
     if let Some(token) = &config.token {
         if !config.is_auth_exempt(&path) && !authorized(&parts.headers, token) {
             let response = Response::error(
@@ -394,40 +399,57 @@ where
         }
     }
 
-    let body = match read_body(body, &config).await {
-        Ok(body) => body,
-        Err(response) => {
-            metrics.record_status(response.status);
-            return response;
+    let matched = router.lookup(&parts.method, &path);
+    let method = parts.method.clone();
+
+    let response = match matched {
+        Some((RouteHandler::Streaming(handler), params)) => {
+            let request = StreamRequest {
+                method: parts.method,
+                path: path.clone(),
+                query,
+                headers: parts.headers,
+                params,
+                body: IncomingBody::new(body),
+            };
+            handler.call(state, request).await
+        }
+        Some((RouteHandler::Buffered(handler), params)) => {
+            let body = match read_body(body, &config).await {
+                Ok(body) => body,
+                Err(response) => {
+                    metrics.record_status(response.status);
+                    return response;
+                }
+            };
+            let request = NRequest {
+                method: parts.method,
+                path: path.clone(),
+                query,
+                headers: parts.headers,
+                params,
+                body,
+            };
+            handler.call(state, request).await
+        }
+        None => {
+            // Read for the gate semantics only: an unrouted oversized body
+            // still answers 413 before the 404, and a stalled body 408.
+            if let Err(response) = read_body(body, &config).await {
+                metrics.record_status(response.status);
+                return response;
+            }
+            match builtin(&config, &metrics, &parts.method, &path) {
+                Some(response) => response,
+                None => Response::error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    &format!("no route for {} {}", parts.method, path),
+                ),
+            }
         }
     };
 
-    let mut request = NRequest {
-        method: parts.method,
-        path,
-        query,
-        headers: parts.headers,
-        params: Vec::new(),
-        body,
-    };
-
-    let Some((handler, params)) = router.lookup(&request.method, &request.path) else {
-        let response = match builtin(&config, &metrics, &request.method, &request.path) {
-            Some(response) => response,
-            None => Response::error(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                &format!("no route for {} {}", request.method, request.path),
-            ),
-        };
-        metrics.record_status(response.status);
-        return response;
-    };
-
-    request.params = params;
-    let method = request.method.clone();
-    let path = request.path.clone();
-    let response = handler.call(state, request).await;
     metrics.record_status(response.status);
     if response.status.is_server_error() {
         log_error(&config, &format!("{method} {path} -> {}", response.status));

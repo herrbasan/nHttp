@@ -5,7 +5,10 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use nhttp::{Method, Request, Response, Router, Server, ServerConfig, ServerError, StatusCode};
+use nhttp::{
+    Bytes, Method, Request, Response, Router, Server, ServerConfig, ServerError, StatusCode,
+    StreamRequest,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -730,6 +733,23 @@ async fn oversized_bodies_are_refused_with_413() {
     assert_eq!(response.status, 413);
     assert!(response.body_str().contains("body_too_large"));
 
+    // An unrouted path keeps the same gate order: the body is read (and
+    // refused) before the 404 is decided.
+    let mut unrouted = Client::connect(server.addr).await;
+    unrouted
+        .write(b"POST /nope HTTP/1.1\r\nhost: test\r\ncontent-length: 4096\r\n\r\n")
+        .await
+        .expect("unrouted head");
+    unrouted
+        .write(&vec![b'a'; 2048])
+        .await
+        .expect("unrouted body");
+    let unrouted_response = unrouted.read().await.expect("unrouted 413");
+    assert_eq!(
+        unrouted_response.status, 413,
+        "unrouted oversized bodies must still answer 413"
+    );
+
     server.stop().await;
 }
 
@@ -1090,6 +1110,12 @@ async fn sse_streams_frames_over_a_live_body() {
     let text = String::from_utf8_lossy(&raw);
     assert!(text.starts_with("HTTP/1.1 200"), "unexpected head: {text}");
     assert!(text.contains("text/event-stream"), "missing content type");
+    // `sse` delegates to `stream`; these two headers must survive that path.
+    assert!(text.contains("cache-control: no-cache"), "missing no-cache");
+    assert!(
+        text.contains("x-accel-buffering: no"),
+        "missing x-accel-buffering"
+    );
     for index in 0..3 {
         assert!(
             text.contains(&format!("data: tick {index}")),
@@ -1098,6 +1124,388 @@ async fn sse_streams_frames_over_a_live_body() {
         assert!(text.contains(&format!("id: {index}")), "missing id {index}");
     }
     assert!(text.contains("event: tick"));
+
+    server.stop().await;
+}
+
+// ------------------------------------------------- wildcard + streaming ----
+
+/// Decode a `transfer-encoding: chunked` response body so the test compares the
+/// payload the client actually received, not the wire framing.
+fn decode_chunked(raw: &[u8]) -> Vec<u8> {
+    let head_end = find(raw, b"\r\n\r\n").expect("response head") + 4;
+    let mut out = Vec::new();
+    let mut pos = head_end;
+    loop {
+        let line_end = pos + find(&raw[pos..], b"\r\n").expect("chunk size line");
+        let line = String::from_utf8_lossy(&raw[pos..line_end]).into_owned();
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16).expect("chunk size in hex");
+        pos = line_end + 2;
+        if size == 0 {
+            return out;
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size + 2;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wildcard_tail_matches_one_or_more_raw_segments() {
+    let router: Router<App> = Router::new()
+        .get("/v1/files/gc", |_: App, _: Request| async move {
+            Response::text(StatusCode::OK, "gc")
+        })
+        .get("/v1/files/:bucket", |_: App, req: Request| async move {
+            Response::text(
+                StatusCode::OK,
+                format!("param:{}", req.param("bucket").unwrap_or("<none>")),
+            )
+        })
+        .get("/v1/files/*path", |_: App, req: Request| async move {
+            Response::text(
+                StatusCode::OK,
+                format!("wild:{}", req.param("path").unwrap_or("<none>")),
+            )
+        })
+        .get("/v1/thumbnail/*path", |_: App, req: Request| async move {
+            Response::text(
+                StatusCode::OK,
+                format!("thumb:{}", req.param("path").unwrap_or("<none>")),
+            )
+        });
+    let server = start(ServerConfig::default(), router, App).await;
+    let addr = server.addr;
+
+    // One remaining segment.
+    let single = request(
+        addr,
+        "GET /v1/thumbnail/a.png HTTP/1.1\r\nhost: test\r\n\r\n",
+    )
+    .await;
+    assert_eq!(single.status, 200);
+    assert_eq!(single.body_str(), "thumb:a.png");
+
+    // Many remaining segments, joined with '/'.
+    let multi = request(
+        addr,
+        "GET /v1/thumbnail/a/b/c.png HTTP/1.1\r\nhost: test\r\n\r\n",
+    )
+    .await;
+    assert_eq!(multi.body_str(), "thumb:a/b/c.png");
+
+    // Values stay raw: %2F and %20 are neither decoded nor split.
+    let raw = request(
+        addr,
+        "GET /v1/thumbnail/a%2Fb/c%20d.png HTTP/1.1\r\nhost: test\r\n\r\n",
+    )
+    .await;
+    assert_eq!(raw.body_str(), "thumb:a%2Fb/c%20d.png");
+
+    // Priority: static > param > wildcard at the same position.
+    let gc = request(addr, "GET /v1/files/gc HTTP/1.1\r\nhost: test\r\n\r\n").await;
+    assert_eq!(gc.body_str(), "gc", "static segment lost to a wildcard");
+    let bucket = request(addr, "GET /v1/files/b1 HTTP/1.1\r\nhost: test\r\n\r\n").await;
+    assert_eq!(
+        bucket.body_str(),
+        "param:b1",
+        "param segment lost to a wildcard"
+    );
+    let tail = request(
+        addr,
+        "GET /v1/files/b1/f.txt HTTP/1.1\r\nhost: test\r\n\r\n",
+    )
+    .await;
+    assert_eq!(tail.body_str(), "wild:b1/f.txt");
+
+    // A wildcard tail requires at least one segment.
+    let bare = request(addr, "GET /v1/thumbnail HTTP/1.1\r\nhost: test\r\n\r\n").await;
+    assert_eq!(bare.status, 404, "wildcard must not match zero segments");
+    let empty = request(addr, "GET /v1/thumbnail/ HTTP/1.1\r\nhost: test\r\n\r\n").await;
+    assert_eq!(empty.status, 404, "wildcard must not match zero segments");
+
+    // Method still scopes the route.
+    let wrong_method = request(
+        addr,
+        "POST /v1/thumbnail/a.png HTTP/1.1\r\nhost: test\r\n\r\n",
+    )
+    .await;
+    assert_eq!(wrong_method.status, 404);
+
+    server.stop().await;
+}
+
+#[test]
+#[should_panic(expected = "must be the final segment")]
+fn wildcard_outside_the_last_segment_panics_at_registration() {
+    let _: Router<App> = Router::new().get("/v1/*path/more", |_: App, _: Request| async move {
+        Response::empty(StatusCode::OK)
+    });
+}
+
+#[test]
+#[should_panic(expected = "needs a name")]
+fn wildcard_without_a_name_panics_at_registration() {
+    let _: Router<App> = Router::new().get("/v1/*", |_: App, _: Request| async move {
+        Response::empty(StatusCode::OK)
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streamed_response_delivers_over_two_mib_past_idle_timeout() {
+    const CHUNK: usize = 64 * 1024;
+    const CHUNKS: usize = 33; // 2 MiB + 64 KiB, over a 100 ms idle budget
+
+    let router: Router<App> = Router::new().get("/download", |_: App, _: Request| async move {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            for index in 0..CHUNKS {
+                // A per-chunk marker makes a lost or duplicated chunk visible.
+                let mut chunk = vec![b'x'; CHUNK];
+                chunk[..8].copy_from_slice(&(index as u64).to_be_bytes());
+                if tx.send(Bytes::from(chunk)).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        Response::stream(StatusCode::OK, "application/octet-stream", rx)
+    });
+    let server = start(
+        ServerConfig {
+            idle_timeout: Duration::from_millis(100),
+            read_timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+        router,
+        App,
+    )
+    .await;
+
+    let mut stream = TcpStream::connect(server.addr).await.expect("connect");
+    stream
+        .write_all(b"GET /download HTTP/1.1\r\nhost: test\r\nconnection: close\r\n\r\n")
+        .await
+        .expect("write");
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
+        .await
+        .expect("streamed download was killed by idle_timeout")
+        .expect("stream read");
+
+    let text = String::from_utf8_lossy(&raw[..find(&raw, b"\r\n\r\n").unwrap_or(0)]);
+    assert!(text.starts_with("HTTP/1.1 200"), "unexpected head: {text}");
+    assert!(
+        text.contains("content-type: application/octet-stream"),
+        "custom content type lost: {text}"
+    );
+
+    let body = decode_chunked(&raw);
+    assert_eq!(body.len(), CHUNK * CHUNKS, "streamed body length mismatch");
+    for index in 0..CHUNKS {
+        let start = index * CHUNK;
+        let marker = u64::from_be_bytes(body[start..start + 8].try_into().expect("marker"));
+        assert_eq!(marker as usize, index, "chunk {index} arrived out of order");
+        assert!(
+            body[start + 8..start + CHUNK].iter().all(|b| *b == b'x'),
+            "chunk {index} payload corrupted"
+        );
+    }
+    println!(
+        "stream: {} bytes in {CHUNKS} chunks over a 100 ms idle budget",
+        body.len()
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_stream_accepts_bodies_larger_than_max_body_bytes() {
+    const CAP: usize = 64 * 1024;
+    const UPLOAD: usize = 512 * 1024;
+
+    let router: Router<App> = Router::new()
+        .post("/upload/gc", |_: App, _: Request| async move {
+            Response::text(StatusCode::OK, "static-buffered")
+        })
+        .post_stream(
+            "/upload/:name",
+            |_: App, mut req: StreamRequest| async move {
+                let exact = req.body.size_hint().exact();
+                let header = req.header("x-test").unwrap_or("<none>").to_string();
+                let param = req.param("name").unwrap_or("<none>").to_string();
+                let query = req.query_param("mode").unwrap_or_default();
+                let mut total = 0usize;
+                let mut chunks = 0usize;
+                loop {
+                    match req.body.next_chunk().await {
+                        Ok(Some(chunk)) => {
+                            total += chunk.len();
+                            chunks += 1;
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            return Response::error(
+                                StatusCode::BAD_REQUEST,
+                                "bad_body",
+                                &err.to_string(),
+                            )
+                        }
+                    }
+                }
+                Response::text(
+                    StatusCode::OK,
+                    format!(
+                        "{total}:{chunks}:{}:{header}:{param}:{query}",
+                        exact.unwrap_or(0)
+                    ),
+                )
+            },
+        );
+    let server = start(
+        ServerConfig {
+            max_body_bytes: CAP,
+            read_timeout: Duration::from_secs(10),
+            ..Default::default()
+        },
+        router,
+        App,
+    )
+    .await;
+
+    let mut client = Client::connect(server.addr).await;
+    let head = format!(
+        "POST /upload/photo.jpg?mode=fast HTTP/1.1\r\nhost: test\r\nx-test: yes\r\ncontent-length: {UPLOAD}\r\n\r\n"
+    );
+    client.write(head.as_bytes()).await.expect("head");
+    let piece = vec![b'z'; 16 * 1024];
+    for _ in 0..UPLOAD / piece.len() {
+        client.write(&piece).await.expect("upload chunk");
+    }
+    let response = client.read().await.expect("upload response");
+    assert_eq!(
+        response.status,
+        200,
+        "streaming upload hit the buffered cap: {}",
+        response.body_str()
+    );
+    let body = response.body_str();
+    let fields: Vec<&str> = body.split(':').collect();
+    assert_eq!(fields[0], UPLOAD.to_string(), "byte count mismatch");
+    assert_eq!(
+        fields[2],
+        UPLOAD.to_string(),
+        "size_hint lost the exact length"
+    );
+    assert_eq!(fields[3], "yes", "header missing from StreamRequest");
+    assert_eq!(fields[4], "photo.jpg", "path param missing");
+    assert_eq!(fields[5], "fast", "query decoding missing");
+    println!("post_stream: {body} (cap {CAP})");
+
+    // Route priority is kind-agnostic: a static buffered route still beats a
+    // streaming `:param` route at the same position.
+    let static_route = request(
+        server.addr,
+        "POST /upload/gc HTTP/1.1\r\nhost: test\r\ncontent-length: 0\r\n\r\n",
+    )
+    .await;
+    assert_eq!(static_route.status, 200);
+    assert_eq!(static_route.body_str(), "static-buffered");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_handler_can_abort_mid_upload_with_413() {
+    let router: Router<App> =
+        Router::new().put_stream("/limited", |_: App, mut req: StreamRequest| async move {
+            let mut total = 0usize;
+            loop {
+                match req.body.next_chunk().await {
+                    Ok(Some(chunk)) => {
+                        total += chunk.len();
+                        if total > 16 * 1024 {
+                            return Response::error(
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                "body_too_large",
+                                "streaming cap exceeded, upload aborted",
+                            );
+                        }
+                    }
+                    Ok(None) => return Response::text(StatusCode::OK, format!("{total}")),
+                    Err(err) => {
+                        return Response::error(
+                            StatusCode::BAD_REQUEST,
+                            "bad_body",
+                            &err.to_string(),
+                        )
+                    }
+                }
+            }
+        });
+    let server = start(ServerConfig::default(), router, App).await;
+
+    let mut client = Client::connect(server.addr).await;
+    let head = "PUT /limited HTTP/1.1\r\nhost: test\r\ncontent-length: 1048576\r\n\r\n";
+    client.write(head.as_bytes()).await.expect("head");
+    // More than the handler's 16 KiB cap, far less than the promised 1 MiB.
+    client.write(&vec![b'q'; 64 * 1024]).await.expect("body");
+    let response = client.read().await.expect("abort response");
+    assert_eq!(response.status, 413);
+    assert!(response.body_str().contains("body_too_large"));
+    println!("post_stream abort: handler closed the stream with 413");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_rejects_a_streaming_route_before_reading_the_body() {
+    let router: Router<App> =
+        Router::new().post_stream("/upload", |_: App, req: StreamRequest| async move {
+            let mut total = 0usize;
+            let mut body = req.body;
+            while let Ok(Some(chunk)) = body.next_chunk().await {
+                total += chunk.len();
+            }
+            Response::text(StatusCode::OK, format!("{total}"))
+        });
+    let server = start(
+        ServerConfig {
+            token: Some("s3cret".to_string()),
+            read_timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+        router,
+        App,
+    )
+    .await;
+
+    // Claims a 1 MiB body, sends none: auth must answer from the head alone.
+    let started = Instant::now();
+    let unauth = request(
+        server.addr,
+        "POST /upload HTTP/1.1\r\nhost: test\r\ncontent-length: 1048576\r\n\r\n",
+    )
+    .await;
+    assert_eq!(unauth.status, 401);
+    assert!(unauth.body_str().contains("unauthorized"));
+    assert!(
+        started.elapsed() < Duration::from_millis(1000),
+        "401 arrived after {:?} — the streaming body was read first",
+        started.elapsed()
+    );
+
+    // The same head with a bearer token reaches the handler.
+    let mut client = Client::connect(server.addr).await;
+    client
+        .write(
+            b"POST /upload HTTP/1.1\r\nhost: test\r\nauthorization: Bearer s3cret\r\ncontent-length: 4\r\n\r\nabcd",
+        )
+        .await
+        .expect("authorized upload");
+    let ok = client.read().await.expect("authorized response");
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.body_str(), "4");
 
     server.stop().await;
 }

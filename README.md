@@ -7,6 +7,11 @@ Bare `tokio` + `hyper` 1.x. No `axum`, no `tower`, no middleware tower of
 babble. A router, a request, a response, and four gates that decide whether a
 transport is safe to put in front of real workloads.
 
+**v0.2.0** adds three capabilities with no new dependencies and no breaking
+changes: wildcard tail routes (`*name`), general streaming responses
+(`Response::stream`), and opt-in streaming request bodies (`post_stream`,
+`put_stream`, `route_stream`).
+
 ```rust
 use nhttp::{Request, Response, Router, Server, ServerConfig, StatusCode};
 
@@ -41,7 +46,11 @@ async fn main() -> Result<(), nhttp::ServerError> {
 - **Shutdown drains.** In-flight handlers finish; idle keep-alive sockets close;
   the accept loop stops; the drain is bounded by `shutdown_drain_timeout`.
 - **Auth is decided before the body is read.** An unauthenticated request that
-  claims a 1 MB body is answered `401` without waiting for one byte.
+  claims a 1 MB body is answered `401` without waiting for one byte — buffered
+  and streaming routes alike.
+- **Streams are never killed by idle.** A chunked download or SSE stream that
+  outlives `idle_timeout` is unaffected, and a slow streaming upload is not
+  reaped either; idle only guards the keep-alive gap.
 
 ## Config
 
@@ -52,8 +61,8 @@ async fn main() -> Result<(), nhttp::ServerError> {
 | `token` | `None` | Bearer token; empty string is rejected at bind |
 | `auth_exempt_paths` | `["/health", "/metrics"]` | Exact raw-path matches |
 | `max_connections` | `1024` | Hard cap, rejects with `503` (must be `>= 1`) |
-| `max_body_bytes` | 64 MiB | Overflow answers `413` (must be `>= 1`) |
-| `read_timeout` | 30s | Request head + whole body read |
+| `max_body_bytes` | 64 MiB | Buffered overflow answers `413` (must be `>= 1`); streaming routes are exempt |
+| `read_timeout` | 30s | Request head + buffered body read; streaming routes own their read policy |
 | `idle_timeout` | 30s | No bytes flowing on a connection |
 | `write_timeout` | 30s | Single response write |
 | `shutdown_drain_timeout` | 10s | In-flight drain bound |
@@ -67,18 +76,52 @@ at request time.
 ## Routing rules
 
 - `:name` marks a parameter segment; everything else is static.
-- **Static wins**: at each position a static segment beats a parameter, leftmost
-  first. `/v2/dbs/:name/files/gc` can never be shadowed by
-  `/v2/dbs/:name/files/:bucket/:filename` or `/files/:bucket`.
-- Path parameters stay **raw** — `%2F` is neither decoded nor split.
-  Query values *are* decoded (`+` → space, `%XX` → byte).
+- `*name` marks a **wildcard tail** and is valid only as the final segment. It
+  matches **one or more** remaining segments, joined with `/` (e.g.
+  `/v1/thumbnail/*path` binds `param("path") == Some("a/b/c.png")`). A `*`
+  elsewhere, or with no name, panics at `route(...)` registration.
+- **Static > param > wildcard**: at each position a static segment beats a
+  parameter, which beats a wildcard, leftmost first. `/v1/files/gc` can never be
+  shadowed by `/v1/files/:bucket` or `/v1/files/*path`.
+- Path parameters and wildcard tails stay **raw** — `%2F` is neither decoded nor
+  split. Query values *are* decoded (`+` → space, `%XX` → byte).
 - No `HEAD` → `GET` mapping. An unmatched method/path is `404`.
+
+## Streaming
+
+Both directions, zero extra crates, available in the default build.
+
+```rust
+// Response body: push Bytes into an mpsc channel; each becomes a DATA frame.
+let (tx, rx) = tokio::sync::mpsc::channel(8);
+tokio::spawn(async move { let _ = tx.send(bytes::Bytes::from("chunk")).await; });
+Response::stream(StatusCode::OK, "application/octet-stream", rx)
+
+// Request body: the handler reads it chunk by chunk and owns the cap.
+Router::new().post_stream("/upload/:name", |_: App, mut req: nhttp::StreamRequest| async move {
+    let mut total = 0usize;
+    while let Some(chunk) = req.body.next_chunk().await.unwrap_or(None) {
+        total += chunk.len();
+        if total > 2 * 1024 * 1024 * 1024 {
+            return Response::error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "cap");
+        }
+    }
+    Response::text(StatusCode::OK, format!("{total}"))
+})
+```
+
+A streaming route is handed the body **unread**: `max_body_bytes` and
+`read_timeout` do not apply, the handler answers `413` itself. Auth is still
+checked before a single body byte is read. Buffered routes
+(`get`/`post`/`put`/`patch`/`delete`/`route`) keep the v0.1.0 behaviour exactly.
 
 ## Features
 
-- `sse` — `Response::sse(rx)` streams a hyper body over
-  `tokio::sync::mpsc::Receiver<Bytes>`, zero extra crates. `SseEvent` frames the
-  wire format.
+- `sse` — `Response::sse(rx)`: raw `text/event-stream` over
+  `tokio::sync::mpsc::Receiver<Bytes>`, plus `Cache-Control: no-cache` and
+  `X-Accel-Buffering: no`. It is a thin wrapper over `Response::stream`; the
+  feature stays only so v0.1.0 callers keep their `cfg` gates.
+- `Response::stream` itself is unconditional — no feature needed.
 - WebSocket (`ws`) is deliberately **not** implemented in Phase 1. A half-wired
   feature is worse than an absent one; it arrives with the first real consumer.
 
