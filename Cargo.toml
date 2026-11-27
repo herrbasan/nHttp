@@ -1,0 +1,23 @@
+[package]
+name = "nhttp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Lean HTTP/1.1 transport core for the nTeligence Rust stack (bare tokio + hyper)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/herrbasan/nHttp"
+
+[features]
+default = []
+# Server-sent events: a Response::sse(body) streaming hyper Body over an
+# mpsc::Receiver<Bytes>. Zero additional crates.
+sse = []
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "signal", "macros"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-graceful", "http1"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+nlogger = { git = "https://github.com/herrbasan/nLogger", tag = "v0.1.0" }
