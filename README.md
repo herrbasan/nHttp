@@ -1,11 +1,14 @@
 # nHttp
 
-Lean HTTP/1.1 transport core for the nTeligence Rust stack — one shared crate
-that nDB, nVDB, nGateway and the bundled runner all serve through.
+Lean HTTP/1.1 transport core for the **n000b.org** Rust stack — one shared crate
+that nDB, nVDB, nMedia, nGateway and the bundled runner all serve through.
 
 Bare `tokio` + `hyper` 1.x. No `axum`, no `tower`, no middleware tower of
 babble. A router, a request, a response, and four gates that decide whether a
 transport is safe to put in front of real workloads.
+
+Part of **The Machine**, the personal lab that precedes the open-source
+**n000b.org** platform (the `n` in every crate name).
 
 **v0.2.0** adds three capabilities with no new dependencies and no breaking
 changes: wildcard tail routes (`*name`), general streaming responses
@@ -73,6 +76,12 @@ async fn main() -> Result<(), nhttp::ServerError> {
 Invalid config fails at `Server::bind` with `ServerError::InvalidConfig` — never
 at request time.
 
+**Streaming routes are exempt from two of these caps.** `post_stream`,
+`put_stream` and `route_stream` hand the body to the handler unread: neither
+`max_body_bytes` nor `read_timeout` applies. The handler owns both — its own size
+cap (answering `413` itself) and its own per-chunk read deadline. Buffered routes
+(`get`/`post`/`put`/`patch`/`delete`/`route`) keep both gates exactly.
+
 ## Routing rules
 
 - `:name` marks a parameter segment; everything else is static.
@@ -110,10 +119,13 @@ Router::new().post_stream("/upload/:name", |_: App, mut req: nhttp::StreamReques
 })
 ```
 
-A streaming route is handed the body **unread**: `max_body_bytes` and
-`read_timeout` do not apply, the handler answers `413` itself. Auth is still
-checked before a single body byte is read. Buffered routes
-(`get`/`post`/`put`/`patch`/`delete`/`route`) keep the v0.1.0 behaviour exactly.
+**Streaming routes own their body policy.** `post_stream` / `put_stream` /
+`route_stream` receive the body unread: `max_body_bytes` and `read_timeout` are
+**not** applied, and a slow streaming upload is not reaped by `idle` either — the
+handler enforces its own byte cap (answering `413` itself) and its own per-chunk
+read deadline. Auth is still checked before a single body byte is read. Buffered
+routes (`get`/`post`/`put`/`patch`/`delete`/`route`) keep the v0.1.0 behaviour
+exactly.
 
 ## Features
 
@@ -134,6 +146,28 @@ cargo run --release --example http_concurrency_stress -- `
 
 Reports p50/p99/max and a status histogram; `503` is accepted as the correct
 answer under a burst.
+
+## Using from another crate
+
+Pin the git tag — never a branch:
+
+```toml
+[dependencies]
+nhttp = { git = "https://github.com/herrbasan/nHttp", tag = "v0.2.0" }
+# SSE sugar (Response::sse) is opt-in; Response::stream needs no feature:
+# nhttp = { git = "https://github.com/herrbasan/nHttp", tag = "v0.2.0", features = ["sse"] }
+```
+
+To iterate against a local checkout without touching the pin, drop a
+**git-ignored** `.cargo/config.toml` in the consuming workspace:
+
+```toml
+[patch."https://github.com/herrbasan/nHttp"]
+nhttp = { path = "D:/DEV/nHttp" }
+```
+
+Never commit that file: a stray path patch overrides the tag everywhere the
+workspace builds. Remove the patch, or bump the tag — do both, not one.
 
 ## Local build note
 

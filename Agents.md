@@ -9,13 +9,16 @@ shutdown, metrics) is identical everywhere and is only ever fixed once.
 
 Option B2, chosen over axum: bare `tokio` + `hyper` 1.x, hand-rolled router,
 hand-rolled body limits. Rationale lives in
-`documentation/Workshop/plan_rust-service-transport-and-nhttp.md` (storage). The
+`documentation/Workshop/archive/plan_rust-service-transport-and-nhttp.md` (storage). The
 short version: a handful of well-understood hundred lines beats a middleware
 stack whose failure modes we do not own, and the crate must survive 10 years of
 dependency churn.
 
 **Hard constraint:** no `axum`, no `tower`. Adding either defeats the reason
 this crate exists.
+
+`nhttp` is part of **The Machine** — the personal lab that precedes the
+open-source **n000b.org** platform, which is where the `n` prefix comes from.
 
 ## Layout
 
@@ -151,7 +154,7 @@ flood cannot pin all 256 reject slots for the full write budget. `Server::bind`
 passes `(bind, port)` to `TcpListener::bind`, so `::1` / `::` bind without any
 bracket formatting.
 
-## Startup/shutdown/shutdown details
+## Startup & shutdown details
 
 - `BoundServer::serve()` installs a Ctrl-C handler (`expect`: if the OS cannot
   install one, the process can never be stopped — not a survivable state).
